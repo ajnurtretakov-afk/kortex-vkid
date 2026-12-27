@@ -28,4 +28,5 @@ module.exports = async (req, res) => {
     }
   }
   res.end(result.body || '');
-};
+}; const http = require('http');
+http.createServer((req, res) => module.exports(req, res)).listen(process.env.PORT || 3000);
