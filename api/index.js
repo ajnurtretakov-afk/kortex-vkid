@@ -1,5 +1,6 @@
 "use strict";
 const crypto = require("crypto");
+const http = require("http");
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -13,10 +14,32 @@ const reply = (code, obj) => ({ statusCode: code, headers: CORS, body: JSON.stri
 const b64url = (buf) =>
   Buffer.from(buf).toString("base64").replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
 
-function firebaseCustomToken(uid, claims) {
+function firebaseCredentials() {
+  const raw = process.env.FB_SERVICE_ACCOUNT;
+  if (raw) {
+    try {
+      const sa = JSON.parse(raw.trim());
+      if (sa.client_email && sa.private_key) {
+        return { email: sa.client_email, key: sa.private_key };
+      }
+    } catch (e) {
+      console.error("FB_SERVICE_ACCOUNT JSON parse failed:", e.message);
+    }
+  }
   const email = process.env.FB_CLIENT_EMAIL;
-  const key = String(process.env.FB_PRIVATE_KEY || "").replace(/\\n/g, "\n");
-  if (!email || !key.includes("PRIVATE KEY")) throw new Error("server_not_configured");
+  let key = String(process.env.FB_PRIVATE_KEY || "").trim();
+  if ((key.startsWith('"') && key.endsWith('"')) || (key.startsWith("'") && key.endsWith("'"))) {
+    key = key.slice(1, -1);
+  }
+  key = key.replace(/\\n/g, "\n");
+  return { email, key };
+}
+
+function firebaseCustomToken(uid, claims) {
+  const { email, key } = firebaseCredentials();
+  if (!email || !key || !key.includes("PRIVATE KEY")) {
+    throw new Error("server_not_configured");
+  }
   const now = Math.floor(Date.now() / 1000);
   const head = b64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
   const body = b64url(JSON.stringify({
@@ -49,6 +72,7 @@ async function vkPost(url, params) {
 async function handler(event) {
   if ((event.httpMethod || "").toUpperCase() === "OPTIONS") return { statusCode: 204, headers: CORS, body: "" };
   if ((event.httpMethod || "").toUpperCase() !== "POST") return reply(405, { error: "method_not_allowed" });
+
   let inp = {};
   try {
     inp = JSON.parse(event.isBase64Encoded
@@ -77,6 +101,7 @@ async function handler(event) {
       state
     });
     if (!tok.access_token) return reply(401, { error: "vk_denied" });
+
     const info = await vkPost("https://id.vk.com/oauth2/user_info", {
       client_id: clientId,
       access_token: tok.access_token
@@ -84,6 +109,7 @@ async function handler(event) {
     const u = info.user || {};
     const vkId = String(u.user_id || tok.user_id || "");
     if (!/^\d{1,20}$/.test(vkId)) return reply(401, { error: "vk_denied" });
+
     const token = firebaseCustomToken("vk_" + vkId, { vk: true });
     return reply(200, {
       token,
@@ -99,8 +125,6 @@ async function handler(event) {
   }
 }
 
-// Встроенный HTTP-сервер для Layero
-const http = require("http");
 const PORT = process.env.PORT || 3000;
 
 http.createServer(async (req, res) => {
