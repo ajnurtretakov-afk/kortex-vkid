@@ -5,25 +5,36 @@ try {
     if (sa.private_key) process.env.FB_PRIVATE_KEY = sa.private_key;
   }
 } catch (e) {}
-/* Kortex — сервер входа через VK ID (Layero, Node.js 18+, без внешних библиотек).
+
+/* Kortex — сервер входа через VK ID (Layero, Node.js 18+, без внешних библиотек). Версия 1.1.8.
  *
- * 1.1.7: кроме обычного входа умеет ПРИВЯЗЫВАТЬ VK ID к уже существующему аккаунту Kortex
- * (зарегистрированному по почте). После привязки вход через VK ID открывает тот же аккаунт.
+ * 1.1.7: привязка VK ID к аккаунту, зарегистрированному по почте.
+ * 1.1.8: — вкладки «Вход» и «Регистрация» различаются (поле intent):
+ *            intent "login"    — входим только в существующий аккаунт, иначе ошибка vk_not_registered;
+ *            intent "register" — если аккаунт уже есть, ошибка vk_already_registered; если VK ID
+ *                                свободен или его прежний аккаунт удалён — создаётся НОВЫЙ аккаунт
+ *                                (для удалённого — новый uid vk_<id>_<суффикс>, старые данные недоступны);
+ *            без intent (старые версии приложения) — как в 1.1.7.
+ *        — полное удаление аккаунтов: профиль, приватные данные, фото, сессии, push-токены, username,
+ *          номер телефона, привязки VK ID и учётная запись входа (Firebase Auth) — после удаления
+ *          войти в старый аккаунт нельзя, можно только зарегистрироваться заново;
+ *        — фоновая проверка (раз в 3 часа и при запросах): автоудаление неактивных аккаунтов
+ *          (30/90/180/365 дней), дочистка удалённых аккаунтов, снятие истёкших временных блокировок.
  *
  * POST /  (JSON)
- *   Вход:      { code, code_verifier, device_id, state }
- *              → { token, first_name, last_name, avatar }   (token — Firebase custom token)
- *              uid = привязанный аккаунт из vkLinks/{vkId}, иначе "vk_<id VK>"; claim vk=true
+ *   Вход/регистрация: { code, code_verifier, device_id, state, intent? }
+ *              → { token, first_name, last_name, avatar }   (token — Firebase custom token, claim vk=true)
  *   Привязка:  { mode: "link", id_token, code, code_verifier, device_id, state }
  *              → { linked: true, vk_id, first_name, last_name }
- *              Ошибки: vk_has_account (у этого VK уже есть отдельный аккаунт vk_<id>),
- *                      vk_linked_other (VK привязан к другому аккаунту), bad_session, email_not_verified
+ *              Ошибки: vk_has_account, vk_linked_other, bad_session, email_not_verified
+ *   Очистка:   { mode: "purge", id_token, uid }   — удалённый аккаунт (сам человек или разработчик)
+ *   Проверка:  { mode: "sweep" }                   — запустить фоновую проверку (не чаще раза в 10 мин)
  *
  * Переменные окружения:
+ *   FB_SERVICE_ACCOUNT — JSON ключа сервисного аккаунта Firebase (мост в начале файла)
+ *                        или FB_CLIENT_EMAIL + FB_PRIVATE_KEY
  *   VK_CLIENT_ID     — ID приложения VK ID (55000662)
  *   VK_REDIRECT_URI  — https://kortex-3af27.web.app/vk
- *   FB_CLIENT_EMAIL  — client_email из ключа сервисного аккаунта Firebase
- *   FB_PRIVATE_KEY   — private_key из того же ключа (можно с \n вместо переносов строк)
  *   FB_PROJECT_ID    — (необязательно) по умолчанию kortex-3af27
  *   FB_API_KEY       — (необязательно) публичный ключ Firebase Web API для проверки сессии
  *   PORT             — (необязательно) по умолчанию 3000
@@ -87,7 +98,7 @@ async function googleToken() {
   if (gTok && gTok.exp > Date.now() + 60000) return gTok.v;
   const { email, key } = saCreds();
   const now = Math.floor(Date.now() / 1000);
-  const assertion = signJwt({ iss: email, scope: "https://www.googleapis.com/auth/datastore", aud: "https://oauth2.googleapis.com/token", iat: now, exp: now + 3600 }, key);
+  const assertion = signJwt({ iss: email, scope: "https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/identitytoolkit https://www.googleapis.com/auth/cloud-platform", aud: "https://oauth2.googleapis.com/token", iat: now, exp: now + 3600 }, key);
   const r = await timedFetch("https://oauth2.googleapis.com/token", {
     method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }).toString()
@@ -120,6 +131,175 @@ async function linkedUid(vkId) {
   if (!uid) return "";
   if (await fsGet(`deletedUsers/${encodeURIComponent(uid)}`)) { await fsDelete(`vkLinks/${vkId}`); return ""; }
   return uid;
+}
+
+/* ---------- 1.1.8: служебные функции Firestore REST ---------- */
+const OWNER_EMAIL = "ajnurtretakov@gmail.com";
+const FS_ROOT = "https://firestore.googleapis.com/v1/";
+async function fsPatch(path, fields) {
+  const mask = Object.keys(fields).map((k) => "updateMask.fieldPaths=" + encodeURIComponent(k)).join("&");
+  const r = await timedFetch(`${FS}/${path}?${mask}`, {
+    method: "PATCH", headers: { Authorization: "Bearer " + await googleToken(), "Content-Type": "application/json" },
+    body: JSON.stringify({ fields })
+  });
+  if (!r.ok) throw Object.assign(fail("firestore_unavailable", 500), { vk: "patch " + path + " " + r.status });
+}
+async function fsDeleteName(name) {
+  await timedFetch(FS_ROOT + name, { method: "DELETE", headers: { Authorization: "Bearer " + await googleToken() } }).catch(() => {});
+}
+/* все документы коллекции (имена + поля), постранично */
+async function fsList(path, max = 2000) {
+  const out = []; let page = "";
+  for (let i = 0; i < 20 && out.length < max; i++) {
+    const r = await timedFetch(`${FS}/${path}?pageSize=300${page ? "&pageToken=" + encodeURIComponent(page) : ""}`, { headers: { Authorization: "Bearer " + await googleToken() } }, 15000);
+    if (r.status === 404) break;
+    if (!r.ok) throw Object.assign(fail("firestore_unavailable", 500), { vk: "list " + path + " " + r.status });
+    const j = await r.json().catch(() => ({}));
+    out.push(...(j.documents || []));
+    page = j.nextPageToken || ""; if (!page) break;
+  }
+  return out;
+}
+/* простой запрос по одному полю (одиночные индексы Firestore создаются автоматически) */
+async function fsQuery(collectionId, field, op, value, limit = 300) {
+  const r = await timedFetch(`${FS}:runQuery`, {
+    method: "POST", headers: { Authorization: "Bearer " + await googleToken(), "Content-Type": "application/json" },
+    body: JSON.stringify({ structuredQuery: { from: [{ collectionId }], where: { fieldFilter: { field: { fieldPath: field }, op, value } }, limit } })
+  }, 15000);
+  if (!r.ok) throw Object.assign(fail("firestore_unavailable", 500), { vk: "query " + collectionId + " " + r.status });
+  const j = await r.json().catch(() => []);
+  return (Array.isArray(j) ? j : []).map((x) => x.document).filter(Boolean);
+}
+const docId = (d) => decodeURIComponent(String(d?.name || "").split("/").pop());
+const fStr = (d, k) => d?.fields?.[k]?.stringValue ?? "";
+const fInt = (d, k) => Number(d?.fields?.[k]?.integerValue ?? d?.fields?.[k]?.doubleValue ?? 0) || 0;
+const fTime = (d, k) => { const v = d?.fields?.[k]?.timestampValue; return v ? Date.parse(v) || 0 : 0; };
+const fBool = (d, k) => d?.fields?.[k]?.booleanValue === true;
+const fType = (d, k) => d?.fields?.[k] ? Object.keys(d.fields[k])[0] : "";
+
+/* Удалить учётную запись входа (почта/пароль, Google, VK ID) — после этого старый вход невозможен */
+async function authDelete(uid) {
+  const r = await timedFetch(`https://identitytoolkit.googleapis.com/v1/projects/${PROJECT_ID}/accounts:delete`, {
+    method: "POST", headers: { Authorization: "Bearer " + await googleToken(), "Content-Type": "application/json" },
+    body: JSON.stringify({ localId: uid })
+  });
+  if (r.ok) return true;
+  const j = await r.json().catch(() => ({}));
+  const msg = String(j?.error?.message || "");
+  if (msg.includes("USER_NOT_FOUND")) return true; /* уже удалена */
+  console.warn("auth delete", uid, r.status, msg);
+  return false;
+}
+async function authLookup(uid) {
+  const r = await timedFetch(`https://identitytoolkit.googleapis.com/v1/projects/${PROJECT_ID}/accounts:lookup`, {
+    method: "POST", headers: { Authorization: "Bearer " + await googleToken(), "Content-Type": "application/json" },
+    body: JSON.stringify({ localId: [uid] })
+  });
+  const j = await r.json().catch(() => ({}));
+  return j?.users?.[0] || null;
+}
+
+/* Полное удаление аккаунта. reason: "self" | "admin" | "inactive" */
+async function purgeUser(uid, reason) {
+  if (!/^[A-Za-z0-9_\-]{6,128}$/.test(uid)) return false;
+  const au = await authLookup(uid).catch(() => null);
+  if (au && String(au.email || "").toLowerCase() === OWNER_EMAIL) { console.warn("purge: владелец не удаляется"); return false; }
+  const enc = encodeURIComponent(uid);
+  const marker = await fsGet(`deletedUsers/${enc}`);
+  if (!marker) {
+    await fsSet(`deletedUsers/${enc}`, { at: { timestampValue: new Date().toISOString() }, reason: { stringValue: reason } });
+  }
+  const user = await fsGet(`users/${enc}`);
+  const username = fStr(user, "username").toLowerCase();
+  let phoneHash = "";
+  const contacts = await fsGet(`users/${enc}/private/contacts`).catch(() => null);
+  phoneHash = fStr(contacts, "phoneHash");
+  /* подколлекции профиля */
+  for (const k of ["profile", "prefs", "contacts", "presence", "hidden"]) await fsDelete(`users/${enc}/private/${k}`);
+  for (const sub of ["photos", "sessions", "private"]) {
+    const docs = await fsList(`users/${enc}/${sub}`).catch(() => []);
+    for (const d of docs) await fsDeleteName(d.name);
+  }
+  await fsDelete(`users/${enc}`);
+  await fsDelete(`pushTokens/${enc}`);
+  /* username, номер телефона, привязки VK ID */
+  if (username) { const un = await fsGet(`usernames/${encodeURIComponent(username)}`).catch(() => null); if (!un || fStr(un, "uid") === uid || !fStr(un, "uid")) await fsDelete(`usernames/${encodeURIComponent(username)}`); }
+  for (const d of await fsQuery("usernames", "uid", "EQUAL", { stringValue: uid }).catch(() => [])) await fsDeleteName(d.name);
+  if (phoneHash) { const ph = await fsGet(`phones/${encodeURIComponent(phoneHash)}`).catch(() => null); if (ph && fStr(ph, "uid") === uid) await fsDelete(`phones/${encodeURIComponent(phoneHash)}`); }
+  for (const d of await fsQuery("phones", "uid", "EQUAL", { stringValue: uid }).catch(() => [])) await fsDeleteName(d.name);
+  for (const d of await fsQuery("vkLinks", "uid", "EQUAL", { stringValue: uid }).catch(() => [])) await fsDeleteName(d.name);
+  /* учётная запись входа */
+  const authGone = await authDelete(uid).catch(() => false);
+  if (authGone) await fsPatch(`deletedUsers/${enc}`, { purgedAt: { timestampValue: new Date().toISOString() } }).catch(() => {});
+  console.log("purged:", uid, reason, authGone ? "(auth deleted)" : "(auth pending)");
+  return true;
+}
+
+/* ---------- 1.1.8: фоновая проверка ---------- */
+let lastSweep = 0, sweeping = null;
+const SWEEP_EVERY = 3 * 3600e3;
+const AUTO_DEL_DAYS = [30, 90, 180, 365];
+async function sweep() {
+  if (sweeping) return sweeping;
+  lastSweep = Date.now();
+  sweeping = (async () => {
+    const now = Date.now(); const stat = { inactive: 0, purged: 0, unbanned: 0 };
+    /* а) автоудаление: кто не заходил дольше выбранного срока */
+    try {
+      const old = await fsQuery("users", "activeAt", "LESS_THAN", { timestampValue: new Date(now - 30 * 864e5).toISOString() }, 500);
+      for (const d of old) {
+        const days = fInt(d, "autoDelete"), at = fTime(d, "activeAt");
+        if (!AUTO_DEL_DAYS.includes(days) || !at || at + days * 864e5 >= now) continue;
+        if (await purgeUser(docId(d), "inactive").catch((e) => { console.warn("inactive", e.message); return false; })) stat.inactive++;
+      }
+    } catch (e) { console.warn("sweep inactive:", e.message, e.vk || ""); }
+    /* б) дочистка аккаунтов, удалённых из приложения (сам человек, разработчик, неактивность) */
+    try {
+      const del = await fsList("deletedUsers", 3000);
+      for (const d of del) {
+        if (fType(d, "purgedAt")) continue;
+        const r = fStr(d, "reason");
+        if (await purgeUser(docId(d), ["self", "admin", "inactive"].includes(r) ? r : "admin").catch((e) => { console.warn("purge", e.message); return false; })) stat.purged++;
+      }
+    } catch (e) { console.warn("sweep deleted:", e.message, e.vk || ""); }
+    /* в) истёкшие временные блокировки снимаются сами */
+    try {
+      const banned = await fsQuery("users", "status", "EQUAL", { stringValue: "banned" }, 500);
+      for (const d of banned) {
+        const until = fTime(d, "bannedUntil");
+        if (!until || until > now || fBool(d, "updateLock")) continue;
+        await fsPatch(`users/${encodeURIComponent(docId(d))}`, {
+          status: { stringValue: "active" }, bannedUntil: { nullValue: null }, bannedAt: { nullValue: null }, banReason: { stringValue: "" }
+        }).then(() => stat.unbanned++).catch((e) => console.warn("unban", e.message));
+      }
+    } catch (e) { console.warn("sweep bans:", e.message, e.vk || ""); }
+    console.log("sweep done:", JSON.stringify(stat));
+    return stat;
+  })().finally(() => { sweeping = null; });
+  return sweeping;
+}
+function maybeSweep() {
+  if (Date.now() - lastSweep < SWEEP_EVERY) return;
+  try { saCreds(); } catch (e) { return; }
+  sweep().catch((e) => console.warn("sweep", e.message));
+}
+
+/* 1.1.8: прежний аккаунт этого VK ID удалён — новый аккаунт получает новый uid vk_<id>_<суффикс>,
+   а VK ID запоминается за ним (vkLinks/{vkId}, kind "vk"). Старые чаты и данные ему недоступны. */
+async function freshVkUid(vk) {
+  for (let i = 0; i < 5; i++) {
+    const uid = "vk_" + vk.vkId + "_" + crypto.randomBytes(5).toString("hex").slice(0, 8);
+    if (await fsGet(`users/${uid}`) || await fsGet(`deletedUsers/${uid}`)) continue;
+    await fsSet(`vkLinks/${vk.vkId}`, {
+      uid: { stringValue: uid },
+      name: { stringValue: [vk.first_name, vk.last_name].filter(Boolean).join(" ").slice(0, 80) },
+      linkedAt: { timestampValue: new Date().toISOString() },
+      kind: { stringValue: "vk" }
+    });
+    console.log("vk re-register:", vk.vkId, "->", uid);
+    return uid;
+  }
+  throw fail("firestore_unavailable", 500);
 }
 
 /* Проверка сессии Kortex (Firebase ID token) для привязки */
@@ -164,6 +344,33 @@ async function handler(event) {
   const redirect = String(process.env.VK_REDIRECT_URI || "");
   if (!/^\d{3,15}$/.test(clientId) || !/^https:\/\//.test(redirect)) return reply(500, { error: "server_not_configured" });
 
+  /* 1.1.8: дочистка удалённого аккаунта и фоновая проверка — без кода VK */
+  if (body.mode === "sweep") {
+    if (Date.now() - lastSweep < 10 * 60e3) return reply(200, { ok: true, skipped: true });
+    try { saCreds(); } catch (e) { return reply(500, { error: "server_not_configured" }); }
+    sweep().catch(() => {});
+    return reply(200, { ok: true, started: true });
+  }
+  if (body.mode === "purge") {
+    try {
+      const me = await sessionUser(String(body.id_token || ""));
+      const target = String(body.uid || "");
+      const owner = String(me.email || "").toLowerCase() === OWNER_EMAIL && me.emailVerified;
+      let admin = owner;
+      try { admin = admin || JSON.parse(me.customAttributes || "{}").admin === true; } catch (e) { /* ignore */ }
+      if (!target || (target !== me.localId && !admin)) return reply(403, { error: "forbidden" });
+      if (target === me.localId && owner) return reply(403, { error: "forbidden" });
+      /* удаляем только то, что уже помечено удалённым в приложении */
+      if (!(await fsGet(`deletedUsers/${encodeURIComponent(target)}`))) return reply(409, { error: "not_deleted" });
+      const ok = await purgeUser(target, target === me.localId ? "self" : "admin");
+      return reply(200, { ok });
+    } catch (e) {
+      console.error("purge failed:", e.message, e.vk || "");
+      return reply(e.status || 500, { error: ["server_not_configured", "firestore_unavailable", "bad_session"].includes(e.message) ? e.message : "purge_failed" });
+    }
+  }
+  maybeSweep();
+
   const inp = { code: String(body.code || ""), verifier: String(body.code_verifier || ""), deviceId: String(body.device_id || ""), state: String(body.state || "") };
   if (!/^[\x21-\x7e]{8,2000}$/.test(inp.code) || !/^[\w\-~.]{43,128}$/.test(inp.verifier) || !/^[\x21-\x7e]{4,300}$/.test(inp.deviceId) || !/^[\w\-]{16,128}$/.test(inp.state)) {
     return reply(400, { error: "bad_request" });
@@ -173,12 +380,13 @@ async function handler(event) {
       /* ---------- Привязка VK ID к аккаунту, вошедшему по почте ---------- */
       const user = await sessionUser(String(body.id_token || ""));
       const uid = user.localId;
-      if (/^vk_\d+$/.test(uid)) return reply(400, { error: "already_vk" });
+      if (/^vk_\d+(_[a-z0-9]+)?$/.test(uid)) return reply(400, { error: "already_vk" });
       if (!user.emailVerified) return reply(403, { error: "email_not_verified" });
       const vk = await vkIdentity(clientId, redirect, inp);
       if (await fsGet(`users/vk_${vk.vkId}`)) return reply(409, { error: "vk_has_account" });
       const cur = await linkedUid(vk.vkId);
-      if (cur && cur !== uid) return reply(409, { error: "vk_linked_other" });
+      /* 1.1.8: VK ID уже открывает отдельный аккаунт (созданный заново через VK ID) */
+      if (cur && cur !== uid) return reply(409, { error: /^vk_/.test(cur) ? "vk_has_account" : "vk_linked_other" });
       await fsSet(`vkLinks/${vk.vkId}`, {
         uid: { stringValue: uid },
         name: { stringValue: [vk.first_name, vk.last_name].filter(Boolean).join(" ").slice(0, 80) },
@@ -188,11 +396,28 @@ async function handler(event) {
       return reply(200, { linked: true, vk_id: vk.vkId, first_name: vk.first_name, last_name: vk.last_name });
     }
 
-    /* ---------- Обычный вход ---------- */
+    /* ---------- Вход / регистрация ---------- */
+    const intent = body.intent === "login" || body.intent === "register" ? body.intent : "";
     const vk = await vkIdentity(clientId, redirect, inp);
-    const uid = (await linkedUid(vk.vkId)) || "vk_" + vk.vkId;
+    const base = "vk_" + vk.vkId;
+    const link = await linkedUid(vk.vkId);
+    const candidate = link || base;
+    const candDeleted = !link && !!(await fsGet(`deletedUsers/${base}`));
+    const registered = !candDeleted && !!(await fsGet(`users/${encodeURIComponent(candidate)}`));
+    let uid = candidate;
+    if (intent === "login") {
+      /* «Вход»: только в существующий аккаунт */
+      if (!registered) return reply(404, { error: "vk_not_registered" });
+    } else if (intent === "register") {
+      /* «Регистрация»: занятый VK ID не даём зарегистрировать повторно */
+      if (registered) return reply(409, { error: "vk_already_registered" });
+      if (candDeleted) uid = await freshVkUid(vk);
+    } else if (candDeleted) {
+      /* старые версии приложения: прежнее поведение (приложение покажет, что аккаунт удалён) */
+      uid = base;
+    }
     const token = firebaseCustomToken(uid, { vk: true });
-    return reply(200, { token, first_name: vk.first_name, last_name: vk.last_name, avatar: vk.avatar, linked: uid !== "vk_" + vk.vkId });
+    return reply(200, { token, first_name: vk.first_name, last_name: vk.last_name, avatar: vk.avatar, linked: !!link && !/^vk_/.test(link) });
   } catch (e) {
     console.error("vk auth failed:", e.message, e.vk || "");
     const code = ["server_not_configured", "firestore_unavailable", "bad_session"].includes(e.message) ? e.message : "vk_denied";
@@ -200,6 +425,7 @@ async function handler(event) {
   }
 }
 module.exports.handler = handler;
+module.exports.sweep = sweep;
 
 /* ---------- HTTP-сервер (Layero) ---------- */
 function startServer() {
@@ -214,6 +440,9 @@ function startServer() {
       res.writeHead(out.statusCode, out.headers); res.end(out.body);
     });
   }).listen(port, () => console.log("Kortex VK server running on port " + port));
+  /* 1.1.8: фоновая проверка — через минуту после запуска и затем каждые 3 часа */
+  setTimeout(maybeSweep, 60e3);
+  setInterval(maybeSweep, 15 * 60e3).unref?.();
 }
 if (require.main === module) startServer();
 module.exports.startServer = startServer;
