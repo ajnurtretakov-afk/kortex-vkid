@@ -1,3 +1,10 @@
+try {
+  if (process.env.FB_SERVICE_ACCOUNT) {
+    const sa = JSON.parse(process.env.FB_SERVICE_ACCOUNT);
+    if (sa.client_email) process.env.FB_CLIENT_EMAIL = sa.client_email;
+    if (sa.private_key) process.env.FB_PRIVATE_KEY = sa.private_key;
+  }
+} catch (e) {}
 /* Kortex — сервер входа через VK ID (Layero, Node.js 18+, без внешних библиотек).
  *
  * 1.1.7: кроме обычного входа умеет ПРИВЯЗЫВАТЬ VK ID к уже существующему аккаунту Kortex
