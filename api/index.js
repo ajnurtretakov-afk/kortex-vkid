@@ -6,8 +6,9 @@ try {
   }
 } catch (e) {}
 
-/* Kortex — сервер входа через VK ID (Layero, Node.js 18+, без внешних библиотек). Версия 1.1.8.
+/* Kortex — сервер входа через VK ID (Layero, Node.js 18+, без внешних библиотек). Версия 1.1.9.
  *
+ * 1.1.9: освобождение почты от незавершённой регистрации / удалённого аккаунта (mode "free_email").
  * 1.1.7: привязка VK ID к аккаунту, зарегистрированному по почте.
  * 1.1.8: — вкладки «Вход» и «Регистрация» различаются (поле intent):
  *            intent "login"    — входим только в существующий аккаунт, иначе ошибка vk_not_registered;
@@ -29,6 +30,9 @@ try {
  *              Ошибки: vk_has_account, vk_linked_other, bad_session, email_not_verified
  *   Очистка:   { mode: "purge", id_token, uid }   — удалённый аккаунт (сам человек или разработчик)
  *   Проверка:  { mode: "sweep" }                   — запустить фоновую проверку (не чаще раза в 10 мин)
+ *   Почта:     { mode: "free_email", email, id_token? } — 1.1.9: если почта занята учётной записью
+ *              без профиля Kortex (регистрацию не закончили) или удалённым аккаунтом — она освобождается
+ *              → { free: true } | { freed: true } | { taken: true }
  *
  * Переменные окружения:
  *   FB_SERVICE_ACCOUNT — JSON ключа сервисного аккаунта Firebase (мост в начале файла)
@@ -199,6 +203,46 @@ async function authLookup(uid) {
   return j?.users?.[0] || null;
 }
 
+/* 1.1.9: учётная запись входа по адресу почты */
+async function authLookupEmail(email) {
+  const r = await timedFetch(`https://identitytoolkit.googleapis.com/v1/projects/${PROJECT_ID}/accounts:lookup`, {
+    method: "POST", headers: { Authorization: "Bearer " + await googleToken(), "Content-Type": "application/json" },
+    body: JSON.stringify({ email: [email] })
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw fail("firestore_unavailable", 500);
+  return j?.users?.[0] || null;
+}
+
+/* 1.1.9: освободить почту, если она занята учётной записью без профиля Kortex
+   (регистрацию не довели до конца) или удалённым аккаунтом. Действующие аккаунты не трогаются. */
+async function freeEmail(email, idToken) {
+  email = String(email || "").trim().toLowerCase();
+  if (!/^[^\s@]{1,64}@[^\s@]{1,255}\.[^\s@]{2,}$/.test(email) || email.length > 254) return { status: 400, body: { error: "bad_email" } };
+  if (email === OWNER_EMAIL) return { status: 409, body: { taken: true } };
+  let me = null;
+  if (idToken) me = await sessionUser(idToken);
+  const acc = await authLookupEmail(email);
+  if (!acc?.localId) return { status: 200, body: { free: true } };
+  const id = acc.localId;
+  if (me && me.localId === id) return { status: 200, body: { free: true, mine: true } };
+  const enc = encodeURIComponent(id);
+  const marker = await fsGet(`deletedUsers/${enc}`);
+  const profile = await fsGet(`users/${enc}`);
+  if (profile && !marker) return { status: 409, body: { taken: true } };
+  if (marker) {
+    await purgeUser(id, ["self", "admin", "inactive"].includes(fStr(marker, "reason")) ? fStr(marker, "reason") : "admin");
+  } else {
+    /* профиля нет и не было: удаляем только учётную запись входа и её привязку VK ID */
+    for (const d of await fsQuery("vkLinks", "uid", "EQUAL", { stringValue: id }).catch(() => [])) await fsDeleteName(d.name);
+    for (const d of await fsQuery("phones", "uid", "EQUAL", { stringValue: id }).catch(() => [])) await fsDeleteName(d.name);
+    await authDelete(id);
+  }
+  const still = await authLookupEmail(email).catch(() => null);
+  console.log("free email:", id, still ? "(not freed)" : "(freed)");
+  return still ? { status: 409, body: { taken: true } } : { status: 200, body: { freed: true } };
+}
+
 /* Полное удаление аккаунта. reason: "self" | "admin" | "inactive" */
 async function purgeUser(uid, reason) {
   if (!/^[A-Za-z0-9_\-]{6,128}$/.test(uid)) return false;
@@ -367,6 +411,17 @@ async function handler(event) {
     } catch (e) {
       console.error("purge failed:", e.message, e.vk || "");
       return reply(e.status || 500, { error: ["server_not_configured", "firestore_unavailable", "bad_session"].includes(e.message) ? e.message : "purge_failed" });
+    }
+  }
+  /* 1.1.9: почта, оставшаяся от незавершённой регистрации или удалённого аккаунта */
+  if (body.mode === "free_email") {
+    try {
+      saCreds();
+      const r = await freeEmail(body.email, String(body.id_token || ""));
+      return reply(r.status, r.body);
+    } catch (e) {
+      console.error("free email failed:", e.message, e.vk || "");
+      return reply(e.status || 500, { error: ["server_not_configured", "firestore_unavailable", "bad_session"].includes(e.message) ? e.message : "free_failed" });
     }
   }
   maybeSweep();
